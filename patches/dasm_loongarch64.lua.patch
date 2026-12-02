@@ -1,0 +1,209 @@
+--- original/dasm_loongarch64.lua	2026-12-02 20:46:33.361599375 +0800
++++ /home/username/php-jit-port/dynasm/dasm_loongarch64.lua	2026-12-02 19:02:22.151581219 +0800
+@@ -40,7 +40,7 @@
+ local action_names = {
+   "STOP", "SECTION", "ESC", "REL_EXT",
+   "ALIGN", "REL_LG", "LABEL_LG",
+-  "REL_PC", "LABEL_PC", "IMM", "IMM2",
++  "REL_PC", "LABEL_PC", "IMM", "IMM2", "IMMV", "VREG",
+ }
+ 
+ -- Maximum number of section buffer positions for dasm_put().
+@@ -580,7 +580,8 @@
+ 
+ ------------------------------------------------------------------------------
+ 
+-local function parse_gpr(expr)
++local function parse_gpr(expr, shift)
++  shift = shift or 0
+   local tname, ovreg = match(expr, "^([%w_]+):(r[1-3]?[0-9])$")
+   local tp = map_type[tname or expr]
+   if tp then
+@@ -593,16 +594,30 @@
+   local r = match(expr, "^r([1-3]?[0-9])$")
+   if r then
+     r = tonumber(r)
+-    if r <= 31 then return r, tp end
++    if r <= 31 then return shl(r, shift), tp end
++  end
++  -- Dynamic register expression: Rr(<C expr>) -> VREG action.
++  -- The VREG action patches (reg & 0x1f) << shift into the instruction word.
++  local vreg = match(expr, "^Rr(%b())$")
++  if vreg then
++    waction("VREG", shift, vreg)
++    return 0
+   end
+   werror("bad register name `"..expr.."'")
+ end
+ 
+-local function parse_fpr(expr)
++local function parse_fpr(expr, shift)
++  shift = shift or 0
+   local r = match(expr, "^f([1-3]?[0-9])$")
+   if r then
+     r = tonumber(r)
+-    if r <= 31 then return r end
++    if r <= 31 then return shl(r, shift) end
++  end
++  -- Dynamic FP register expression: Rf(<C expr>) -> VREG action.
++  local vreg = match(expr, "^Rf(%b())$")
++  if vreg then
++    waction("VREG", shift, vreg)
++    return 0
+   end
+   werror("bad register name `"..expr.."'")
+ end
+@@ -626,6 +641,8 @@
+ end
+ 
+ local function parse_imm(imm, bits, shift, scale, signed, action)
++  local stripped = match(imm, "^#(.*)$")
++  if stripped then imm = stripped end
+   local n = tonumber(imm)
+   if n then
+     local m = sar(n, scale)
+@@ -650,6 +667,8 @@
+ end
+ 
+ local function parse_imm21or26(imm, i)
++  local stripped = match(imm, "^#(.*)$")
++  if stripped then imm = stripped end
+   local n = tonumber(imm)
+   if n then
+     -- signed
+@@ -670,9 +689,13 @@
+ end
+ 
+ local function parse_disp(disp)
+-  local imm, reg = match(disp, "^(.*)%(([%w_:]+)%)$")
++  -- Match outer parens; handle dynamic register Rr(...) with nested parens.
++  local imm, reg = match(disp, "^(.+)%((Rr%b())%)$")
++  if not imm then
++    imm, reg = match(disp, "^(.*)%(([%w_:]+)%)$")
++  end
+   if imm then
+-    local r = shl(parse_gpr(reg), 5)
++    local r = parse_gpr(reg, 5)
+     local extname = match(imm, "^extern%s+(%S+)$")
+     if extname then
+       waction("REL_EXT", map_extern[extname], nil, 1)
+@@ -683,10 +706,10 @@
+   end
+   local reg, tailr = match(disp, "^([%w_:]+)%s*(.*)$")
+   if reg and tailr ~= "" then
+-    local r, tp = parse_gpr(reg)
++    local r, tp = parse_gpr(reg, 5)
+     if tp then
+       waction("IMM", 32768+12*32+10, format(tp.ctypefmt, tailr))
+-      return shl(r, 5)
++      return r
+     end
+   end
+   werror("bad displacement `"..disp.."'")
+@@ -718,6 +741,10 @@
+     if extname then
+       return "EXT", map_extern[extname]
+     end
++    -- &expr (C pointer expression)
++    if sub(label, 1, 1) == "&" then
++      return "A", 0, format("(ptrdiff_t)(%s)", sub(label, 2))
++    end
+   end
+   werror("bad label `"..label.."'")
+ end
+@@ -750,19 +777,19 @@
+   -- Process each character.
+   for p in gmatch(sub(template, 9), ".") do
+     if p == "D" then
+-      op = op + shl(parse_gpr(params[n]), 0); n = n + 1
++      op = op + parse_gpr(params[n], 0); n = n + 1
+     elseif p == "J" then
+-      op = op + shl(parse_gpr(params[n]), 5); n = n + 1
++      op = op + parse_gpr(params[n], 5); n = n + 1
+     elseif p == "K" then
+-      op = op + shl(parse_gpr(params[n]), 10); n = n + 1
++      op = op + parse_gpr(params[n], 10); n = n + 1
+     elseif p == "F" then
+-      op = op + shl(parse_fpr(params[n]), 0); n = n + 1
++      op = op + parse_fpr(params[n], 0); n = n + 1
+     elseif p == "G" then
+-      op = op + shl(parse_fpr(params[n]), 5); n = n + 1
++      op = op + parse_fpr(params[n], 5); n = n + 1
+     elseif p == "H" then
+-      op = op + shl(parse_fpr(params[n]), 10); n = n + 1
++      op = op + parse_fpr(params[n], 10); n = n + 1
+     elseif p == "i" then
+-      op = op + shl(parse_fpr(params[n]), 15); n = n + 1
++      op = op + parse_fpr(params[n], 15); n = n + 1
+     elseif p == "I" then
+       op = op + shl(parse_fcc(params[n]), 15); n = n + 1
+     elseif p == "A" then
+@@ -856,17 +883,64 @@
+ 
+ ------------------------------------------------------------------------------
+ 
++-- Evaluate C expressions for data storage.
++local parse_ctx = {}
++local loadenv = setfenv and function(s)
++  local code = loadstring(s, "")
++  if code then setfenv(code, parse_ctx) end
++  return code
++end or function(s)
++  return load(s, "", nil, parse_ctx)
++end
++
+ -- Pseudo-opcodes for data storage.
+-map_op[".long_*"] = function(params)
++local function op_data(params)
+   if not params then return "imm..." end
++  local sz = (params.op == ".long") and 4 or 8
+   for _,p in ipairs(params) do
+     local n = tonumber(p)
+-    if not n then werror("bad immediate `"..p.."'") end
+-    if n < 0 then n = n + 2^32 end
+-    wputw(n)
++    if not n then
++      local code = loadenv("return "..p)
++      if code then
++        local ok, y = pcall(code)
++        if ok and type(y) == "number" then n = y end
++      end
++    end
++    if n then
++      if n < 0 then n = n + 2^32 end
++      wputw(n)
++      if sz == 8 then wputw(0) end
++    else
++      -- Check for label reference first.
++      local is_label = false
++      local mode, v, sn
++      if sub(p, 1, 2) == "=>" or sub(p, 1, 2) == "->" then
++        mode, v, sn = parse_label(p, false)
++        is_label = true
++      end
++      if is_label then
++        if sz == 4 then
++          waction("IMMV", 0, format("(unsigned int)(%s)", p))
++        else
++          waction("REL_PC", v+0x8000, sn, 1)
++        end
++      elseif mode == "A" then
++        waction("IMMV", 0, format("(unsigned int)(%s)", sn))
++        if sz == 8 then waction("IMMV", 0, format("(unsigned int)((unsigned long long)(%s)>>32)", sn)) end
++      else
++        -- C expression (.long code / .long insn->val.u32 / .long w / &addr)
++        local expr = p
++        if sub(expr, 1, 1) == "&" then expr = sub(expr, 2) end
++        waction("IMMV", 0, format("(unsigned int)(%s)", expr))
++        if sz == 8 then waction("IMMV", 0, format("(unsigned int)((unsigned long long)(%s)>>32)", expr)) end
++      end
++    end
+     if secpos+2 > maxsecpos then wflush() end
+   end
+ end
++map_op[".long_*"] = op_data
++map_op[".quad_*"] = op_data
++map_op[".addr_*"] = op_data
+ 
+ -- Alignment pseudo-opcode.
+ map_op[".align_1"] = function(params)
